@@ -2,10 +2,9 @@
   "name": "analytics-connector-ios",
   "private": true,
   "dependencies": {
-    "lodash": "latest",
-    "semantic-release": "latest",
-    "@semantic-release/changelog": "latest",
-    "@semantic-release/git": "latest",
-    "@google/semantic-release-replace-plugin": "latest"
-  }
+    "@semantic-release/changelog": "7.0.0",
+    "@semantic-release/git": "11.0.1",
+    "semantic-release": "25.0.9"
+  },
+  "packageManager": "pnpm@10.34.8+sha512.f627a8e971343afe49dfd0f63d028234201dfa831d5cb588733e1e5f8db26bf16989a32161ab5c1b4db3b1fdbc373160606b5b89e002df6dd19a85adf91fc5a8"
 }

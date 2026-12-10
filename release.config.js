@@ -19,55 +19,7 @@ module.exports = {
           { "path": ".build/artifacts/AnalyticsConnector.xcframework.zip" },
         ]
     }],
-    [
-      "@google/semantic-release-replace-plugin",
-      {
-        "replacements": [
-          {
-            "files": ["Package.swift"],
-            "from": "https://github.com/amplitude/analytics-connector-ios/releases/download/v.*/AnalyticsConnector.xcframework.zip",
-            "to": "https://github.com/amplitude/analytics-connector-ios/releases/download/v${nextRelease.version}/AnalyticsConnector.xcframework.zip",
-            "results": [
-              {
-                "file": "Package.swift",
-                "hasChanged": true,
-                "numMatches": 1,
-                "numReplacements": 1
-              }
-            ],
-            "countMatches": true
-          },
-          {
-            "files": ["Package@swift-5.9.swift"],
-            "from": "https://github.com/amplitude/analytics-connector-ios/releases/download/v.*/AnalyticsConnector.xcframework.zip",
-            "to": "https://github.com/amplitude/analytics-connector-ios/releases/download/v${nextRelease.version}/AnalyticsConnector.xcframework.zip",
-            "results": [
-              {
-                "file": "Package@swift-5.9.swift",
-                "hasChanged": true,
-                "numMatches": 1,
-                "numReplacements": 1
-              }
-            ],
-            "countMatches": true
-          },
-          {
-            "files": ["Package@swift-6.4.swift"],
-            "from": "https://github.com/amplitude/analytics-connector-ios/releases/download/v.*/AnalyticsConnector.xcframework.zip",
-            "to": "https://github.com/amplitude/analytics-connector-ios/releases/download/v${nextRelease.version}/AnalyticsConnector.xcframework.zip",
-            "results": [
-              {
-                "file": "Package@swift-6.4.swift",
-                "hasChanged": true,
-                "numMatches": 1,
-                "numReplacements": 1
-              }
-            ],
-            "countMatches": true
-          },
-        ]
-      }
-    ],
+    "./scripts/release/update-version.js",
     ["@semantic-release/git", {
       "assets": ["CHANGELOG.md", "Package.swift", "Package@swift-5.9.swift", "Package@swift-6.4.swift"],
       "message": "chore(release): ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
