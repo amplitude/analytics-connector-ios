@@ -1,0 +1,6 @@
+minimumReleaseAge: 10080
+trustPolicy: no-downgrade
+
+overrides:
+  # release.config.js publishes Swift artifacts to GitHub and omits the npm plugin.
+  "semantic-release>@semantic-release/npm": "-"
