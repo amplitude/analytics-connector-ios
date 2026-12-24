@@ -1,0 +1,411 @@
+name: Publisher release
+
+# Called only by amplitude/sdk-publisher/.github/workflows/analytics-connector-ios.yml, pinned by full SHA.
+# In a called workflow the github context is the caller's, so every checkout names its repository and ref.
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: dry-run, prepare or publish
+        type: string
+        required: true
+      release_pr:
+        description: Merged release PR number (publish)
+        type: string
+        default: ''
+      prepare_run_id:
+        description: sdk-publisher run ID of the prepare that opened the PR (publish)
+        type: string
+        default: ''
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  source:
+    if: inputs.mode == 'dry-run' || inputs.mode == 'prepare'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      source_sha: ${{ steps.main.outputs.source_sha }}
+    steps:
+      - name: Read the protected main tip
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha="$(gh api repos/amplitude/analytics-connector-ios/branches/main --jq 'select(.protected == true) | .commit.sha')"
+          if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::analytics-connector-ios main must be protected.'
+            exit 1
+          fi
+          echo "source_sha=$sha" >> "$GITHUB_OUTPUT"
+
+  plan:
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      # Source is only data here: the plan script, its dependencies and release.config.js come from the pinned revision.
+      - name: Checkout source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ needs.source.outputs.source_sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout release tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+
+      - name: Install release dependencies
+        working-directory: tooling
+        run: |
+          corepack install
+          corepack pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Plan the release
+        id: plan
+        working-directory: source
+        env:
+          SOURCE_SHA: ${{ needs.source.outputs.source_sha }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          node ../tooling/scripts/release/plan.mjs --source-sha "$SOURCE_SHA" --workflow-sha "$WORKFLOW_SHA" \
+            --out "$RUNNER_TEMP/release-draft"
+
+      - name: Upload release draft
+        if: steps.plan.outputs.release == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-draft
+          path: ${{ runner.temp }}/release-draft/
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    needs: [source, plan]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ needs.source.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Download release draft
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-draft
+          path: ${{ runner.temp }}/release-draft
+
+      # The build reads none of these files. This only checks, before the long build, that they apply as planned.
+      - name: Apply the release edits
+        run: |
+          draft="$RUNNER_TEMP/release-draft"
+          files="$(jq -r '.files | join(" ")' "$draft/plan.json")"
+          for file in $files; do
+            cp "$draft/$file" "$file"
+          done
+          git add -- $files
+          tree="$(git write-tree)"
+          expected="$(jq -r '.buildTreeSha' "$draft/plan.json")"
+          if [[ "$tree" != "$expected" ]]; then
+            echo "::error::Edited tree $tree differs from the planned tree $expected."
+            exit 1
+          fi
+
+      - name: Set Xcode 16.3
+        run: sudo xcode-select -switch /Applications/Xcode_16.3.app
+
+      - name: Install required platforms
+        run: |
+          xcrun simctl list > /dev/null
+          for platform in iOS tvOS watchOS visionOS; do
+            sudo xcodebuild -downloadPlatform "$platform"
+          done
+
+      - name: Build xcframework
+        run: scripts/build_framework.sh
+
+      - name: Zip and hash xcframework
+        working-directory: .build/artifacts
+        run: |
+          zip -q -r -y AnalyticsConnector.xcframework.zip AnalyticsConnector.xcframework
+          sha256="$(shasum -a 256 AnalyticsConnector.xcframework.zip | cut -d ' ' -f 1)"
+          jq -n --arg sha256 "$sha256" \
+            '[{name: "AnalyticsConnector.xcframework.zip", sha256: $sha256}]' > assets.json
+          cat assets.json
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: |
+            .build/artifacts/AnalyticsConnector.xcframework.zip
+            .build/artifacts/assets.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # The zip's checksum belongs in the release commit. The build job only supplies the zip: the pinned tooling
+  # writes the checksum and records the final tree, also in a dry run.
+  finalize:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ needs.source.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Checkout release tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+
+      - name: Download release draft
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-draft
+          path: ${{ runner.temp }}/release-draft
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Add the checksum
+        working-directory: source
+        run: |
+          node ../tooling/scripts/release/finalize.mjs --draft "$RUNNER_TEMP/release-draft" \
+            --assets "$RUNNER_TEMP/release-assets" --out "$RUNNER_TEMP/release-final"
+          git diff --cached
+
+      - name: Upload final release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-final
+          path: ${{ runner.temp }}/release-final/
+          if-no-files-found: error
+          retention-days: 30
+
+  open-pr:
+    needs: finalize
+    if: inputs.mode == 'prepare'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    environment: analytics-connector-ios-github-prepare
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+
+      - name: Download final release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-final
+          path: ${{ runner.temp }}/release-final
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Get a release PR token
+        id: octo
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/analytics-connector-ios
+          identity: sdk-publisher-analytics-connector-ios-prepare
+
+      - name: Open the release PR as a draft
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.octo.outputs.token }}
+        run: |
+          node tooling/scripts/release/github.mjs prepare --draft "$RUNNER_TEMP/release-final" \
+            --assets "$RUNNER_TEMP/release-assets" --out "$RUNNER_TEMP/release-plan/release-plan.json"
+
+      - name: Upload release plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-plan-454213947-${{ steps.pr.outputs.release_pr }}
+          path: ${{ runner.temp }}/release-plan/release-plan.json
+          if-no-files-found: error
+          retention-days: 30
+
+      # Last step: until it runs, the release PR stays a draft, which cannot be merged.
+      - name: Mark the release PR ready for review
+        env:
+          GH_TOKEN: ${{ steps.octo.outputs.token }}
+          RELEASE_PR: ${{ steps.pr.outputs.release_pr }}
+        run: node tooling/scripts/release/github.mjs ready --release-pr "$RELEASE_PR"
+
+  verify:
+    if: inputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      merge_sha: ${{ steps.verify.outputs.merge_sha }}
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+
+      - name: Download release plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-plan-454213947-${{ inputs.release_pr }}
+          path: ${{ runner.temp }}/release-plan
+          run-id: ${{ inputs.prepare_run_id }}
+          github-token: ${{ github.token }}
+          repository: amplitude/sdk-publisher
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+          run-id: ${{ inputs.prepare_run_id }}
+          github-token: ${{ github.token }}
+          repository: amplitude/sdk-publisher
+
+      - name: Verify the approved release
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ inputs.release_pr }}
+          PREPARE_RUN_ID: ${{ inputs.prepare_run_id }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          node tooling/scripts/release/github.mjs verify --plan "$RUNNER_TEMP/release-plan/release-plan.json" \
+            --assets "$RUNNER_TEMP/release-assets" --release-pr "$RELEASE_PR" \
+            --prepare-run-id "$PREPARE_RUN_ID" --workflow-sha "$WORKFLOW_SHA"
+
+  publish:
+    needs: verify
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 30
+    environment: analytics-connector-ios-github-publish
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release tooling
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: amplitude/analytics-connector-ios
+          ref: ${{ job.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22.23.4"
+          package-manager-cache: false
+
+      - name: Download release plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-plan-454213947-${{ inputs.release_pr }}
+          path: ${{ runner.temp }}/release-plan
+          run-id: ${{ inputs.prepare_run_id }}
+          github-token: ${{ github.token }}
+          repository: amplitude/sdk-publisher
+
+      - name: Download release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-assets
+          path: ${{ runner.temp }}/release-assets
+          run-id: ${{ inputs.prepare_run_id }}
+          github-token: ${{ github.token }}
+          repository: amplitude/sdk-publisher
+
+      - name: Get a release token
+        id: octo
+        uses: amplitude/actions/octo-sts@a225e85fb977d92a74516d364726e42be4408907 # v0
+        with:
+          domain: octo-sts.ops.amplitude.com
+          scope: amplitude/analytics-connector-ios
+          identity: sdk-publisher-analytics-connector-ios-publish
+
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ steps.octo.outputs.token }}
+          MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+        run: |
+          node tooling/scripts/release/github.mjs publish --plan "$RUNNER_TEMP/release-plan/release-plan.json" \
+            --assets "$RUNNER_TEMP/release-assets" --merge-sha "$MERGE_SHA"
